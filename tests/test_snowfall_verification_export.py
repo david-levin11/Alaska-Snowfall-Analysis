@@ -72,19 +72,42 @@ class SnowfallExportTests(unittest.TestCase):
 
     def test_cocorahs_uses_new_snow_and_distinguishes_trace_and_missing(self):
         csv_text = (
-            'StationNumber,StationName,Latitude,Longitude,NewSnowDepth,TotalSnowDepth\n'
-            'AK-01,Total,61,-150,2,28\n'
-            'AK-01,Total,61,-150, NA,29\n'
-            'AK-02,Missing,61,-150, NA,15\n'
-            'AK-03,Trace,61,-150, T,30\n'
-            'AK-04,Zero,61,-150,0,35\n'
+            'ObservationDate,ObservationTime,StationNumber,StationName,Latitude,Longitude,NewSnowDepth,TotalSnowDepth\n'
+            '2026-11-19,04:00 PM,AK-01,Total,61,-150,2,28\n'
+            '2026-11-19,04:15 PM,AK-01,Total,61,-150, NA,29\n'
+            '2026-11-19,04:00 PM,AK-02,Missing,61,-150, NA,15\n'
+            '2026-11-19,04:00 PM,AK-03,Trace,61,-150, T,30\n'
+            '2026-11-19,04:00 PM,AK-04,Zero,61,-150,0,35\n'
         )
         response = SimpleNamespace(text=csv_text, raise_for_status=lambda: None)
         scope = collection_functions({'getCoCoRahs'}, requests=SimpleNamespace(get=lambda *_a, **_k: response))
-        table, _ = scope['getCoCoRahs']('202611181800', '202611191800', 1)
+        table, _ = scope['getCoCoRahs']('202611181800', '202611191800')
         sites = table.set_index('station_id')
         self.assertEqual(sites.snowfall.to_dict(), {'AK-01': 2., 'AK-03': 0., 'AK-04': 0.})
         self.assertEqual(sites.zero_reason.to_dict(), {'AK-01': '', 'AK-03': 'reported_trace', 'AK-04': ''})
+
+    def test_cocorahs_filters_the_utc_observation_window_before_summing(self):
+        csv_text = (
+            'ObservationDate,ObservationTime,EntryDateTime,StationNumber,StationName,Latitude,Longitude,NewSnowDepth\n'
+            '2026-12-14,05:07 PM,,AK-MS-30,Palmer 2.6 NW,61.6275,-149.1616,4.3\n'
+            '2026-12-13, 04:58 PM, 2026-12-13 06:00 PM, AK-MS-30, Palmer 2.6 NW, 61.6275, -149.1616, 0.7\n'
+            '2026-12-12,05:30 PM,,AK-MS-30,Palmer 2.6 NW,61.6275,-149.1616,0.0\n'
+            '2026-12-12,12:00 PM,,AK-MS-30,Palmer 2.6 NW,61.6275,-149.1616,10.0\n'
+            '2026-12-13,06:00 PM,,AK-B,Boundary,61,-150,1.0\n'
+        )
+        params_seen = []
+
+        def get(url, *, params, timeout):
+            params_seen.append(params)
+            return SimpleNamespace(text=csv_text, raise_for_status=lambda: None)
+
+        scope = collection_functions({'getCoCoRahs'}, requests=SimpleNamespace(get=get))
+        table, _ = scope['getCoCoRahs']('202612121200', '202612131800')
+        sites = table.set_index('station_id')
+        self.assertEqual(sites.snowfall.to_dict(), {'AK-B': 1., 'AK-MS-30': .7})
+        self.assertEqual(sites.loc['AK-MS-30', 'datetime'], pd.Timestamp('2026-12-13 16:58'))
+        self.assertEqual(params_seen[0]['TimesInGMT'], 'true')
+        self.assertEqual(params_seen[0]['enddate'], '12/13/2026')
 
     def test_coop_queries_new_snow_and_keeps_report_times_aligned_between_chunks(self):
         first = '2026-11-18T18:00:00Z'

@@ -71,7 +71,10 @@ sample times used and the depth change before clipping or rounding. Automatic
 depth endpoints can be filtered or interpolated values. The original
 `snowfall` column remains the value to review and edit for the snowfall map.
 
-CoCoRaHS totals use the daily `NewSnowDepth` field. Missing reports are excluded
+CoCoRaHS totals use the daily `NewSnowDepth` field. The script requests UTC
+observation times and sums 24-hour reports ending after the requested start
+and at or before the requested end. The 24-hour values are used as reported,
+without splitting them across the event window. Missing reports are excluded
 from sums, and trace-only totals carry a `reported_trace` flag. COOP requests
 the Synoptic 24-hour new snowfall and precipitation variables. A COOP site with
 a valid new snowfall report takes precedence over its depth-change estimate.

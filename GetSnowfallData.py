@@ -675,74 +675,38 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True, r
         print(f"Done calculating obs from {site['STID']}")
     return outputdict
 
-def calcPrecipDuration(start, end):
+def getCoCoRahs(start, end):
+    """Aggregate daily reports whose observation endpoints fall within (start, end] UTC."""
+    base_url = 'https://data.cocorahs.org/export/exportreports.aspx'
     trstart = datetime.strptime(start, '%Y%m%d%H%M')
     trend = datetime.strptime(end, '%Y%m%d%H%M')
-    duration = trend-trstart
-    duration_days = duration.days
-    duration_hours = duration.seconds/3600
-    #durations less than a day get 24hr snow amounts
-    if duration_days < 1 and duration_hours > 0:
-        time = 1
-    # if its 1 day exactly, grab 1 day totals
-    if duration_days >= 1 and duration_days < 2 and duration_hours < 1:
-        time = 1
-    # if its more than 24hrs but less than 48 grab 2 day totals
-    if duration_days >= 1 and duration_days < 2 and duration_hours >= 1:
-        time = 2
-    # if its 2 days exactly, grab 2 day totals
-    if duration_days >= 2 and duration_days < 3 and duration_hours < 1:
-        time = 2
-    # if its more than 48hrs but less than 72 grab 3 day totals
-    if duration_days >= 2 and duration_days < 3 and duration_hours >= 1:
-        time = 3
-     # if its 3 days exactly, grab 3 day totals
-    if duration_days >= 3 and duration_days < 4 and duration_hours < 1:
-        time = 3
-    # if its more than 72hrs but less than 96 grab 4 day totals
-    if duration_days >= 3 and duration_days < 4 and duration_hours >= 1:
-        time = 4
-     # if its 4 days exactly, grab 4 day totals
-    if duration_days >= 4 and duration_days < 5 and duration_hours < 1:
-        time = 4
-    # if its more than 96hrs but less than 120 grab 5 day totals
-    if duration_days >= 4 and duration_days < 5 and duration_hours >= 1:
-        time = 5
-    if duration_days >=5 and duration_days < 6 and duration_hours < 1:
-        time = 5
-    # time ranges > 5 days don't exist on IRIS
-    if duration_days >=6:
-        raise RuntimeError
-        time = 0
-    return time 
-
-def getCoCoRahs(start, end, duration): 
-    # base url for grabbing CoCoRahs
-    base_url = 'https://data.cocorahs.org/export/exportreports.aspx?ReportType=Daily&Format=CSV&State=AK'
-    # converting start and end to datetime objects
-    trstart = datetime.strptime(start, '%Y%m%d%H%M')
-    trend = datetime.strptime(end, '%Y%m%d%H%M')
-    # if the ending hour is > 18 then we need to try to grab the next days total
-    end_hour = trend.hour
-    next_day = trend+timedelta(days = 1)
-    if end_hour > 18:
-        end_range = duration+1
-    else:
-        end_range = duration
-    # building our list of days for which to grab daily CoCoRahs data
-    # building our CoCoRahs date range
-    start_format = trstart.strftime('%m/%d/%Y')
-    end_format = (trstart + timedelta(days=end_range)).strftime('%m/%d/%Y')
-    date_for_file = trstart.strftime('%Y%m%d')+'_'+(trstart + timedelta(days=end_range)).strftime('%Y%m%d')
-    url = base_url+'&startdate='+start_format+'&enddate='+end_format
-    response = requests.get(url, timeout=30)
+    # The service accepts calendar dates. Include the preceding date for reports
+    # whose local observation date comes before their UTC date.
+    params = {
+        'ReportType': 'Daily', 'Format': 'CSV', 'State': 'AK', 'TimesInGMT': 'true',
+        'startdate': (trstart - timedelta(days=1)).strftime('%m/%d/%Y'),
+        'enddate': trend.strftime('%m/%d/%Y'),
+    }
+    date_for_file = f'{trstart:%Y%m%d}_{trend:%Y%m%d}'
+    response = requests.get(base_url, params=params, timeout=30)
     response.raise_for_status()
     group_cols = ['StationNumber', 'StationName', 'Latitude', 'Longitude']
     quantities = ['NewSnowDepth', 'NewSnowSWE', 'TotalPrecipAmt']
-    df = pd.read_csv(StringIO(response.text), dtype={'StationNumber': str},
-                     usecols=lambda column: column in (*group_cols, *quantities))
-    if 'NewSnowDepth' not in df:
-        raise ValueError('The CoCoRaHS export has no NewSnowDepth column.')
+    time_cols = ['ObservationDate', 'ObservationTime']
+    df = pd.read_csv(StringIO(response.text), dtype={'StationNumber': str}, skipinitialspace=True,
+                     usecols=lambda column: column in (*group_cols, *quantities, *time_cols))
+    required = {*group_cols, *time_cols, 'NewSnowDepth'}
+    if missing := required.difference(df.columns):
+        raise RuntimeError(f'CoCoRaHS export is missing required columns: {", ".join(sorted(missing))}.')
+    endpoints = pd.to_datetime(
+        df['ObservationDate'].astype('string').str.strip() + ' '
+        + df['ObservationTime'].astype('string').str.strip(),
+        format='%Y-%m-%d %I:%M %p', errors='coerce',
+    )
+    if endpoints.isna().any():
+        logging.getLogger(__name__).warning('CoCoRaHS reports excluded for a missing or invalid observation date/time.')
+    df = df.loc[endpoints.gt(trstart) & endpoints.le(trend)].copy()
+    df['datetime'] = endpoints.loc[df.index]
     new_snow = df['NewSnowDepth'].astype('string').str.strip().str.upper()
     df['_snow_trace'] = new_snow.eq('T').fillna(False)
     for column in quantities:
@@ -758,6 +722,7 @@ def getCoCoRahs(start, end, duration):
     totals['zero_reason'] = np.where(trace_zero, 'reported_trace', '')
     totals['sensor_variable'] = 'NewSnowDepth'
     totals['ObType'] = 'CoCoRahs'
+    totals['datetime'] = df.loc[df['NewSnowDepth'].notna()].groupby(group_cols)['datetime'].max()
     df3 = totals.reset_index().rename(columns={
         'StationNumber': 'station_id', 'StationName': 'stationname', 'Latitude': 'Lat',
         'Longitude': 'Lon', 'TotalPrecipAmt': 'Precip', 'NewSnowDepth': 'snowfall', 'NewSnowSWE': 'SWE',
@@ -974,15 +939,9 @@ def execute(START, END, WFO, ZEROS):
         lsr_df.to_csv(os.path.join(DATAPATH, LSR_FILE))
     ## Gathering CoCoRahs Data
     logger.info('Now grabbing CoCoRahs data')
-    duration = calcPrecipDuration(START, END)
-    logger.info('Precip duration is %s', duration)
-    if duration != 0:
-        coco_df, cocoflname = getCoCoRahs(START, END, duration)
-        coco_df.to_csv(os.path.join(DATAPATH, cocoflname))
-        logger.info('CoCoRahs data now saved to %s', os.path.join(DATAPATH, cocoflname))
-    else:
-        logger.info('Precipitation duration is 0 hrs.  Please choose a different start and end time!')
-        sys.exit()
+    coco_df, cocoflname = getCoCoRahs(START, END)
+    coco_df.to_csv(os.path.join(DATAPATH, cocoflname))
+    logger.info('CoCoRahs data now saved to %s', os.path.join(DATAPATH, cocoflname))
     ## Gathering COOP data...there will likely be duplicates between LSRs/COOPs/CoCoRahs so
     ## need thorough QC for the best analysis
     logger.info('Now grabbing COOP data')
@@ -1092,9 +1051,10 @@ def input():
         tkinter.messagebox.showwarning(title=None, message='End date is before your start date.  Please try again!')
         window.destroy()
         sys.exit()
-    except RuntimeError:
-        logger.info('Requested time range is > 5 days.  Try again with a shorter time range')
-        tkinter.messagebox.showwarning(title=None, message='Requested time range is > 5 days.  Try again with a shorter time range')
+    except RuntimeError as exc:
+        message = str(exc) or 'Requested time range is > 5 days.  Try again with a shorter time range'
+        logger.info(message)
+        tkinter.messagebox.showwarning(title=None, message=message)
         window.destroy()
         sys.exit()
 
