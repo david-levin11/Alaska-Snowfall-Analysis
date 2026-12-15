@@ -71,6 +71,11 @@ sample times used and the depth change before clipping or rounding. Automatic
 depth endpoints can be filtered or interpolated values. The original
 `snowfall` column remains the value to review and edit for the snowfall map.
 
+CoCoRaHS totals use the daily `NewSnowDepth` field. Missing reports are excluded
+from sums, and trace-only totals carry a `reported_trace` flag. COOP requests
+the Synoptic 24-hour new snowfall and precipitation variables. A COOP site with
+a valid new snowfall report takes precedence over its depth-change estimate.
+
 After QC, export the **same saved CSV you use for the ArcGIS analysis**. Run
 this example in the snowfall analysis folder using the actual event window
 in UTC. The event window can differ from the padded retrieval dates.

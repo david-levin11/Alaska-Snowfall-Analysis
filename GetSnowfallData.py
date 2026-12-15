@@ -540,7 +540,7 @@ def manual_depth_change(df, start_dt, end_dt, value_col="Raw", time_col="DateTim
         "depth_change": end_val - start_val
     }
 
-def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
+def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True, reported_snowfall_ids=()):
     # converting start and end to datetime objects
     print(f"json data is: {jsondata}")
     trstart = datetime.strptime(start, '%Y%m%d%H%M')
@@ -552,9 +552,9 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
                      'depth_start_utc', 'depth_end_utc', 'depth_change_in', 'zero_reason')
     for column in depth_columns:
         outputdict.setdefault(column, [])
+    reported_ids = {stid.upper() for stid in reported_snowfall_ids}
     for site in jsondata["STATION"]:
-        if site['MNET_ID'] in SC.COOPIDS:
-            print(f"{site['STID']} is a COOP site and will be handled differently")
+        if site['STID'].upper() in reported_ids:
             continue
 
         raw_out = np.nan
@@ -736,112 +736,110 @@ def getCoCoRahs(start, end, duration):
     date_for_file = trstart.strftime('%Y%m%d')+'_'+(trstart + timedelta(days=end_range)).strftime('%Y%m%d')
     url = base_url+'&startdate='+start_format+'&enddate='+end_format
     response = requests.get(url, timeout=30)
-    csv_data = StringIO(response.text)
-    df = pd.read_csv(csv_data, index_col=0, dtype={'StationNumber': str})
-    #df['EntryDateTime'] = pd.to_datetime(df['EntryDateTime'], format=' %Y-%m-%d %I:%M %p')
-    cols_to_clean = ['TotalPrecipAmt', 'NewSnowDepth', 'NewSnowSWE', 'TotalSnowDepth', 'TotalSnowSWE']
-    df[cols_to_clean] = df[cols_to_clean].replace({' NA': '0', ' T': '0'})
-    # now summing
-    cols_to_sum = ['TotalPrecipAmt', 'NewSnowDepth', 'NewSnowSWE']
-    groupby_cols = ['StationNumber', 'StationName', 'Latitude', 'Longitude']
-    # changing columns to numeric
-    df[cols_to_sum] = df[cols_to_sum].apply(pd.to_numeric)
-    #summing multiple day precip amounts if necessary
-    df2 = df.groupby(groupby_cols)[cols_to_sum].sum()
-    df2.reset_index(inplace=True)
-    # inserting the type of ob
-    df2.insert(len(df2.columns), column='ObType', value='CoCoRahs')
-    # renaming the columns to match our master sheet
-    df3 = df2.rename(columns={'StationNumber': 'station_id', 'StationName': 'stationname', 'Latitude':'Lat', 'Longitude':'Lon', 'TotalPrecipAmt':'Precip', 'NewSnowDepth':'snowfall', 'NewSnowSWE':'SWE'})
+    response.raise_for_status()
+    group_cols = ['StationNumber', 'StationName', 'Latitude', 'Longitude']
+    quantities = ['NewSnowDepth', 'NewSnowSWE', 'TotalPrecipAmt']
+    df = pd.read_csv(StringIO(response.text), dtype={'StationNumber': str},
+                     usecols=lambda column: column in (*group_cols, *quantities))
+    if 'NewSnowDepth' not in df:
+        raise ValueError('The CoCoRaHS export has no NewSnowDepth column.')
+    new_snow = df['NewSnowDepth'].astype('string').str.strip().str.upper()
+    df['_snow_trace'] = new_snow.eq('T').fillna(False)
+    for column in quantities:
+        if column not in df:
+            df[column] = np.nan
+        values = df[column].astype('string').str.strip().str.upper().replace('T', '0')
+        df[column] = pd.to_numeric(values, errors='coerce')
+    amount = df['NewSnowDepth']
+    df['NewSnowDepth'] = amount.where(np.isfinite(amount) & amount.ge(0))
+    groups = df.groupby(group_cols)
+    totals = groups[quantities].sum(min_count=1).dropna(subset=['NewSnowDepth'])
+    trace_zero = totals['NewSnowDepth'].eq(0) & groups['_snow_trace'].any().reindex(totals.index)
+    totals['zero_reason'] = np.where(trace_zero, 'reported_trace', '')
+    totals['sensor_variable'] = 'NewSnowDepth'
+    totals['ObType'] = 'CoCoRahs'
+    df3 = totals.reset_index().rename(columns={
+        'StationNumber': 'station_id', 'StationName': 'stationname', 'Latitude': 'Lat',
+        'Longitude': 'Lon', 'TotalPrecipAmt': 'Precip', 'NewSnowDepth': 'snowfall', 'NewSnowSWE': 'SWE',
+    })
     myfile = 'AK_CoCoRahs_'+date_for_file+'.csv'
     return df3, myfile
 
-def downloadCOOP(url, cwa, networkkey, start, end, token):
-    '''
-    Modified to chunk requests by 3 days to avoid 'too many station hours' limit from Synoptic API.
-    '''
-    start_dt = datetime.strptime(start, '%Y%m%d%H%M')
+def downloadCOOP(url, cwa, networkkey, start, end, token, snowvar, pcpvar):
+    """Fetch 24-hour snowfall and precipitation, joining chunks by report time."""
+    current_start = datetime.strptime(start, '%Y%m%d%H%M')
     end_dt = datetime.strptime(end, '%Y%m%d%H%M')
-    
-    merged_dict = {"STATION": []}
-    station_map = {}
-    
-    current_start = start_dt
-    chunk_days = 3
-    
+    variables = ','.join(name.split('_set_', 1)[0] for name in (snowvar, pcpvar))
+    stations = {}
     while current_start < end_dt:
-        current_end = min(current_start + timedelta(days=chunk_days), end_dt)
-        
+        current_end = min(current_start + timedelta(days=3), end_dt)
         s_str = current_start.strftime('%Y%m%d%H%M')
         e_str = current_end.strftime('%Y%m%d%H%M')
-        
-        req_url = url + f'cwa={cwa}&network={networkkey}&start={s_str}&end={e_str}&units=english&token={token}'
-        
+        req_url = (url + f'cwa={cwa}&network={networkkey}&start={s_str}&end={e_str}'
+                   f'&units=english&vars={variables}&varsoperator=or&token={token}')
         try:
-            page = urllib.request.urlopen(req_url)
-            data = json.loads(page.read())
-            
-            if "STATION" in data:
-                for st in data["STATION"]:
-                    stid = st["STID"]
-                    if stid not in station_map:
-                        station_map[stid] = st
-                    else:
-                        # Append unique observations from this chunk avoiding duplicates
-                        existing_times = set(station_map[stid]["OBSERVATIONS"].get("date_time", []))
-                        if "date_time" in st["OBSERVATIONS"]:
-                            for i, dt in enumerate(st["OBSERVATIONS"]["date_time"]):
-                                if dt not in existing_times:
-                                    for var, vals in st["OBSERVATIONS"].items():
-                                        if var in station_map[stid]["OBSERVATIONS"]:
-                                            station_map[stid]["OBSERVATIONS"][var].append(vals[i])
-                                    existing_times.add(dt)
-        except Exception as e:
-            print(f"Error fetching COOP chunk {s_str} to {e_str}: {e}")
-            
+            with urllib.request.urlopen(req_url) as response:
+                data = json.load(response)
+            for site in data.get('STATION', []):
+                _, reports = stations.setdefault(site['STID'], (site, {}))
+                observations = site['OBSERVATIONS']
+                times = observations.get('date_time', [])
+                for name, values in observations.items():
+                    if name == 'date_time':
+                        continue
+                    for timestamp, value in zip(times, values):
+                        if value is not None:
+                            reports.setdefault(timestamp, {})[name] = value
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logging.getLogger(__name__).warning('COOP chunk %s to %s failed (%s)',
+                                                s_str, e_str, type(exc).__name__)
         current_start = current_end
-        
-    merged_dict["STATION"] = list(station_map.values())
-    return json.dumps(merged_dict).encode('utf-8')
+
+    output = []
+    for metadata, reports in stations.values():
+        times = sorted(reports)
+        names = {name for report in reports.values() for name in report}
+        observations = {name: [reports[timestamp].get(name) for timestamp in times] for name in names}
+        output.append({**metadata, 'OBSERVATIONS': {'date_time': times, **observations}})
+    return json.dumps({'STATION': output}).encode('utf-8')
+
 
 def grabcoopvars(jsondict, snowvar, pcpvar):
-    coopdata = {'stationname': [], 'stid': [], 'Lat': [], 'Lon': [], 'datetime': [], 'snowfall': [], 'Precip': [], 'ObType': [],
-                **{column: [] for column in STATION_COLUMNS}}
+    columns = ('stationname', 'stid', 'Lat', 'Lon', 'datetime', 'snowfall', 'Precip', 'ObType',
+               'sensor_variable', *STATION_COLUMNS)
+    rows = []
     for site in jsondict['STATION']:
-        name = site['NAME']
-        stid = site['STID']
-        lat = site['LATITUDE']
-        lon = site['LONGITUDE']
-        obtype = 'COOP'
-        #print(f'Name is: {name}')
-        #print(site['OBSERVATIONS'])
-        try:
-            snw = round(sum(site['OBSERVATIONS'][snowvar]),1)
-            print(snw)
-            #snwidx = site['OBSERVATIONS'][snowvar].index(-1)
-            snwidx = -1
-        except KeyError:
+        observations = site['OBSERVATIONS']
+        times = pd.to_datetime(observations.get('date_time', []), utc=True, errors='coerce')
+        prefix = snowvar.split('_set_', 1)[0] + '_set_'
+        alternative_keys = sorted(key for key in observations if key.startswith(prefix) and key != snowvar)
+        snow = pd.Series(np.nan, index=range(len(times)))
+        used = []
+        for key in [snowvar, *alternative_keys]:
+            values = pd.to_numeric(pd.Series(observations.get(key, []), dtype='object'), errors='coerce')
+            values = values.reindex(snow.index)
+            take = snow.isna() & np.isfinite(values) & values.ge(0) & times.notna()
+            if take.any():
+                snow.loc[take] = values.loc[take]
+                used.append(key)
+        valid = snow.notna()
+        if not valid.any():
             continue
-        except TypeError:
-            continue
-        try:
-            pcp = site['OBSERVATIONS'][pcpvar][snwidx]
-        except KeyError:
-            continue
-        datetimes = site['OBSERVATIONS']['date_time']
-        dt_converted = [datetime.strptime(x, '%Y-%m-%dT%H:%M:%SZ') for x in datetimes]
-        timedata = dt_converted[snwidx]
-        coopdata['stationname'].append(name)
-        coopdata['stid'].append(stid)
-        coopdata['Lat'].append(lat)
-        coopdata['Lon'].append(lon)
-        coopdata['datetime'].append(timedata)
-        coopdata['snowfall'].append(snw)
-        coopdata['Precip'].append(pcp)
-        coopdata['ObType'].append(obtype)
-        for column, value in synoptic_station_metadata(site, 'COOP').items():
-            coopdata[column].append(value)
-    return coopdata     
+        precip = observations.get(pcpvar, [])
+        rows.append({
+            **synoptic_station_metadata(site, 'COOP'),
+            'stationname': site['NAME'],
+            'stid': site['STID'],
+            'Lat': site['LATITUDE'],
+            'Lon': site['LONGITUDE'],
+            'datetime': times[valid.to_numpy()].max().tz_localize(None),
+            'snowfall': round(snow[valid].sum(), 1),
+            'Precip': precip[-1] if precip else None,
+            'ObType': 'COOP',
+            'sensor_variable': ','.join(used),
+        })
+    return {column: [row[column] for row in rows] for column in columns}
+
 
 def getzeroes(sitelist):
     global TOKEN
@@ -988,7 +986,7 @@ def execute(START, END, WFO, ZEROS):
     ## Gathering COOP data...there will likely be duplicates between LSRs/COOPs/CoCoRahs so
     ## need thorough QC for the best analysis
     logger.info('Now grabbing COOP data')
-    jsondata = parse_json(downloadCOOP(SNOTEL_URL, WFO, COOPNETWORK, START, END, TOKEN))
+    jsondata = parse_json(downloadCOOP(SNOTEL_URL, WFO, COOPNETWORK, START, END, TOKEN, SNOWVAR, PCPVAR))
     #print(jsondata)
     coopvals = grabcoopvars(jsondata, SNOWVAR, PCPVAR)
     coopdf = pd.DataFrame(coopvals)
@@ -1018,7 +1016,10 @@ def execute(START, END, WFO, ZEROS):
         #print(jsondata)
         # now formatting the dataframes with 15 days of data
         logger.info('Now formatting and smoothing snotel data')
-        snoteloutput = formatSNOTELcsv(GRAPHICSPATH, jsondata, {key: [] for key in SC.SNOTEL_DICT}, START, END)
+        snoteloutput = formatSNOTELcsv(
+            GRAPHICSPATH, jsondata, {key: [] for key in SC.SNOTEL_DICT}, START, END,
+            reported_snowfall_ids=coopvals['stid'],
+        )
         # creating output csv
         snotelcsv = pd.DataFrame(snoteloutput)
         newsnotelcsv = snotelcsv.rename(columns={'STID': 'stationname', 'Filtered_Depth':'snowfall'})

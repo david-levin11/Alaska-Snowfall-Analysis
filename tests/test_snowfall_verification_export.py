@@ -1,6 +1,9 @@
 import ast
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
+from io import BytesIO, StringIO
+import json
+import logging
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +21,18 @@ from snowfall_verification_export import (
 LEGACY = ['stationname', 'Lat', 'Lon', 'datetime', 'snowfall', 'SWE', 'Precip', 'ObType']
 
 
+def collection_functions(names, **dependencies):
+    # The application creates a Tk window on import.
+    path = Path(__file__).resolve().parents[1] / 'GetSnowfallData.py'
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    scope = dict(pd=pd, np=np, datetime=datetime, timedelta=timedelta, STATION_COLUMNS=STATION_COLUMNS,
+                 synoptic_station_metadata=synoptic_station_metadata, archive_time=archive_time,
+                 json=json, logging=logging, StringIO=StringIO, **dependencies)
+    exec(compile(tree, str(path), 'exec'), scope)
+    return scope
+
+
 class SnowfallExportTests(unittest.TestCase):
     def test_metadata_appends_to_gis_columns(self):
         original = dict(zip(LEGACY, ['ST01', 60., -150., '', 0., 0., 0., 'SNOWDEPTH_SITE']))
@@ -32,15 +47,10 @@ class SnowfallExportTests(unittest.TestCase):
         self.assertEqual(output.site_type.tolist(), ['SNOTEL'])
 
     def test_depth_and_analyst_zeros_keep_distinct_provenance(self):
-        # Load only the producer functions. The application creates a Tk window on import.
-        path = Path(__file__).resolve().parents[1] / 'GetSnowfallData.py'
-        tree = ast.parse(path.read_text(encoding='utf-8'))
-        names = {'manual_depth_change', 'formatSNOTELcsv', 'parsezerodata'}
-        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-        scope = dict(pd=pd, np=np, datetime=datetime, SC=SimpleNamespace(COOPIDS=[], VARS='snow_depth_set_1'),
-                     check_avg_data_interval=lambda *_: False, STATION_COLUMNS=STATION_COLUMNS,
-                     synoptic_station_metadata=synoptic_station_metadata, archive_time=archive_time)
-        exec(compile(tree, str(path), 'exec'), scope)
+        scope = collection_functions(
+            {'manual_depth_change', 'formatSNOTELcsv', 'parsezerodata'},
+            SC=SimpleNamespace(VARS='snow_depth_set_1'), check_avg_data_interval=lambda *_: False,
+        )
         site = {'STID': 'ST01', 'NAME': 'Example Mountain', 'MNET_ID': 25, 'LATITUDE': 60, 'LONGITUDE': -150}
         rows = {'STATION': [{**site, 'OBSERVATIONS': {
             'date_time': ['2026-11-18T18:00:00Z', '2026-11-19T18:00:00Z'], 'snow_depth_set_1': [20., 19.],
@@ -52,9 +62,63 @@ class SnowfallExportTests(unittest.TestCase):
         self.assertEqual(values['depth_start_utc'], ['2026-11-18T18:00:00Z'])
         self.assertEqual(values['depth_end_utc'], ['2026-11-19T18:00:00Z'])
         self.assertEqual(values['zero_reason'], ['negative_depth_change_clipped'])
+        fresh = {key: [] for key in output}
+        chosen = scope['formatSNOTELcsv']('', rows, fresh, '202611181800', '202611191800',
+                                         plot=False, reported_snowfall_ids=['st01'])
+        self.assertEqual(chosen['STID'], [])
         zeros = scope['parsezerodata']({'STATION': [site]})
         self.assertEqual(zeros.zero_reason.tolist(), ['analyst_entered_zero'])
         self.assertEqual(zeros.snowfall.tolist(), [0])
+
+    def test_cocorahs_uses_new_snow_and_distinguishes_trace_and_missing(self):
+        csv_text = (
+            'StationNumber,StationName,Latitude,Longitude,NewSnowDepth,TotalSnowDepth\n'
+            'AK-01,Total,61,-150,2,28\n'
+            'AK-01,Total,61,-150, NA,29\n'
+            'AK-02,Missing,61,-150, NA,15\n'
+            'AK-03,Trace,61,-150, T,30\n'
+            'AK-04,Zero,61,-150,0,35\n'
+        )
+        response = SimpleNamespace(text=csv_text, raise_for_status=lambda: None)
+        scope = collection_functions({'getCoCoRahs'}, requests=SimpleNamespace(get=lambda *_a, **_k: response))
+        table, _ = scope['getCoCoRahs']('202611181800', '202611191800', 1)
+        sites = table.set_index('station_id')
+        self.assertEqual(sites.snowfall.to_dict(), {'AK-01': 2., 'AK-03': 0., 'AK-04': 0.})
+        self.assertEqual(sites.zero_reason.to_dict(), {'AK-01': '', 'AK-03': 'reported_trace', 'AK-04': ''})
+
+    def test_coop_queries_new_snow_and_keeps_report_times_aligned_between_chunks(self):
+        first = '2026-11-18T18:00:00Z'
+        second = '2026-11-21T18:00:00Z'
+        third = '2026-11-22T18:00:00Z'
+        snow, precip = 'snow_accum_24_hour_set_1', 'precip_accum_24_hour_set_1'
+        base = {'STID': 'COOP1', 'NAME': 'Example COOP', 'MNET_ID': 72, 'LATITUDE': 61, 'LONGITUDE': -150}
+        responses = iter([
+            {'STATION': [{**base, 'OBSERVATIONS': {'date_time': [first, second], precip: [0.1, 0.2]}}]},
+            {'STATION': [{**base, 'OBSERVATIONS': {'date_time': [second, third], snow: [2., None],
+                                                   'snow_accum_24_hour_set_2': [4., 1.],
+                                                   'snow_depth_set_1': [30., 31.]}}]},
+        ])
+        urls = []
+
+        def urlopen(url):
+            urls.append(url)
+            return BytesIO(json.dumps(next(responses)).encode())
+
+        scope = collection_functions({'downloadCOOP', 'grabcoopvars'},
+                                     urllib=SimpleNamespace(request=SimpleNamespace(urlopen=urlopen)))
+        raw = scope['downloadCOOP']('https://example.test/?', 'AFC', '72', '202611181800',
+                                    '202611231800', 'test', snow, precip)
+        variables = [url.partition('&vars=')[2].split('&', 1)[0] for url in urls]
+        self.assertEqual(variables, ['snow_accum_24_hour,precip_accum_24_hour'] * 2)
+        parsed = json.loads(raw)
+        parsed['STATION'].append({**base, 'STID': 'DEPTH_ONLY', 'OBSERVATIONS': {
+            'date_time': [third], 'snow_depth_set_1': [42.],
+        }})
+        output = scope['grabcoopvars'](parsed, snow, precip)
+        self.assertEqual(output['stid'], ['COOP1'])
+        self.assertEqual(output['snowfall'], [3.])
+        self.assertEqual(output['datetime'], [pd.Timestamp(third).tz_localize(None)])
+        self.assertEqual(output['sensor_variable'], [snow + ',snow_accum_24_hour_set_2'])
 
     def test_archive_copy_preserves_reviewed_values(self):
         with tempfile.TemporaryDirectory() as directory:
