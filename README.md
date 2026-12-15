@@ -60,6 +60,31 @@
      - One with **zone-based statistics** (10-90th percentile, median, mean snowfall per zone).
      - One designed for **public sharing**.
 
+### Export a reviewed event for verification
+
+`GetSnowfallData.py` keeps the original GIS CSV filename and columns, with optional
+station and measurement metadata appended. Synoptic columns include station
+ID, site name, network ID and name, and site type when known. Use
+`measurement_method` and `zero_reason` to distinguish reported snowfall,
+depth-change estimates, and analyst-entered zeros. Depth estimates retain the
+sample times used and the depth change before clipping or rounding. Automatic
+depth endpoints can be filtered or interpolated values. The original
+`snowfall` column remains the value to review and edit for the snowfall map.
+
+After QC, export the **same saved CSV you use for the ArcGIS analysis**. Run
+this example in the snowfall analysis folder using the actual event window
+in UTC. The event window can differ from the padded retrieval dates.
+
+```powershell
+python snowfall_verification_export.py "C:/snowfall/data/SnowfallObsTEST.csv" --name Anchorage --start 202611181800 --end 202611191800 --output-dir "C:/snowfall/verification"
+```
+
+This writes `Anchorage_Snowfall_Valid_202611181800_202611191800.csv` with
+`event_start_utc` and `event_end_utc` added. The original report times,
+reviewed amounts, and row selections are carried through. If a report was
+manually revised, its depth metadata still describes the original depth
+estimate. Archive the exported file in the folder used for verification events.
+
 ### Congratulations! 🎉
 Your snowfall analysis is now complete. If you have suggestions for additional data sources, please contact David Levin.
 

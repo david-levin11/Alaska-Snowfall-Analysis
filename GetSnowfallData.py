@@ -21,6 +21,10 @@ from matplotlib.dates import DateFormatter, DayLocator
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 from matplotlib.figure import Figure
 import snowfalloutputconfig as SC
+from snowfall_verification_export import (
+    STATION_COLUMNS, archive_time, build_qc_table,
+    synoptic_station_metadata,
+)
 
 def removegraphics(gpath):
     for f in os.listdir(gpath):
@@ -544,6 +548,10 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
     # removing old graphics first
     if plot:
         removegraphics(graphicspath)
+    depth_columns = (*STATION_COLUMNS, 'measurement_method', 'sensor_variable',
+                     'depth_start_utc', 'depth_end_utc', 'depth_change_in', 'zero_reason')
+    for column in depth_columns:
+        outputdict.setdefault(column, [])
     for site in jsondata["STATION"]:
         if site['MNET_ID'] in SC.COOPIDS:
             print(f"{site['STID']} is a COOP site and will be handled differently")
@@ -552,6 +560,9 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
         raw_out = np.nan
         filtered_out = np.nan
         smoothed_out = np.nan
+        start_sample = end_sample = None
+        depth_change_in = np.nan
+        method = 'manual_snow_depth_change'
 
         filter_check = check_avg_data_interval(
             site['OBSERVATIONS']['date_time'],
@@ -571,6 +582,7 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
         sitedf = pd.concat([dates, depthdf], axis=1)
 
         if filter_check:
+            method = 'filtered_snow_depth_change'
             df_hourly = drop_high_freq(sitedf, "DateTime")
             df1 = gross_check(df_hourly, "Raw")
 
@@ -607,6 +619,8 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
             if not depth_change.empty:
                 raw_out = depth_change["Raw"].iloc[-1] - depth_change["Raw"].iloc[0]
                 filtered_out = depth_change["raw_interp"].iloc[-1] - depth_change["raw_interp"].iloc[0]
+                depth_change_in = filtered_out
+                start_sample, end_sample = depth_change.index[0], depth_change.index[-1]
                 smoothed_out = depth_change["snowfall"].iloc[-1] - depth_change["snowfall"].iloc[0]
                 # Don't include negative snow depths for mapping purposes
                 if filtered_out < 0:
@@ -618,6 +632,9 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
             depth_dict = manual_depth_change(sitedf, trstart, trend, value_col="Raw", time_col="DateTime")
             if depth_dict is not None:
                 raw_out = depth_dict["depth_change"]
+                depth_change_in = raw_out
+                start_sample = depth_dict["start_obs_time"]
+                end_sample = depth_dict["end_obs_time"]
                 filtered_out = depth_dict["depth_change"]
                 smoothed_out = depth_dict["depth_change"]
                 # Don't include negative snow depths for mapping purposes
@@ -633,6 +650,27 @@ def formatSNOTELcsv(graphicspath, jsondata, outputdict, start, end, plot=True):
         outputdict['Raw'].append(raw_out)
         outputdict["Filtered_Depth"].append(round(filtered_out,1))
         outputdict["Smoothed_Depth"].append(round(smoothed_out,1))
+        zero_reason = ''
+        if round(filtered_out, 1) == 0:
+            if start_sample == end_sample:
+                zero_reason = 'same_depth_sample'
+            elif depth_change_in < 0:
+                zero_reason = 'negative_depth_change_clipped'
+            elif depth_change_in == 0:
+                zero_reason = 'no_net_depth_change'
+            else:
+                zero_reason = 'depth_change_rounded_to_zero'
+        metadata = {
+            **synoptic_station_metadata(site),
+            'measurement_method': method,
+            'sensor_variable': 'snow_depth_set_1',
+            'depth_start_utc': archive_time(start_sample),
+            'depth_end_utc': archive_time(end_sample),
+            'depth_change_in': depth_change_in,
+            'zero_reason': zero_reason,
+        }
+        for column in depth_columns:
+            outputdict[column].append(metadata[column])
 
         print(f"Done calculating obs from {site['STID']}")
     return outputdict
@@ -699,7 +737,7 @@ def getCoCoRahs(start, end, duration):
     url = base_url+'&startdate='+start_format+'&enddate='+end_format
     response = requests.get(url, timeout=30)
     csv_data = StringIO(response.text)
-    df = pd.read_csv(csv_data, index_col=0)
+    df = pd.read_csv(csv_data, index_col=0, dtype={'StationNumber': str})
     #df['EntryDateTime'] = pd.to_datetime(df['EntryDateTime'], format=' %Y-%m-%d %I:%M %p')
     cols_to_clean = ['TotalPrecipAmt', 'NewSnowDepth', 'NewSnowSWE', 'TotalSnowDepth', 'TotalSnowSWE']
     df[cols_to_clean] = df[cols_to_clean].replace({' NA': '0', ' T': '0'})
@@ -714,7 +752,7 @@ def getCoCoRahs(start, end, duration):
     # inserting the type of ob
     df2.insert(len(df2.columns), column='ObType', value='CoCoRahs')
     # renaming the columns to match our master sheet
-    df3 = df2.rename(columns={'StationName': 'stationname', 'Latitude':'Lat', 'Longitude':'Lon', 'TotalPrecipAmt':'Precip', 'NewSnowDepth':'snowfall', 'NewSnowSWE':'SWE'})
+    df3 = df2.rename(columns={'StationNumber': 'station_id', 'StationName': 'stationname', 'Latitude':'Lat', 'Longitude':'Lon', 'TotalPrecipAmt':'Precip', 'NewSnowDepth':'snowfall', 'NewSnowSWE':'SWE'})
     myfile = 'AK_CoCoRahs_'+date_for_file+'.csv'
     return df3, myfile
 
@@ -767,7 +805,8 @@ def downloadCOOP(url, cwa, networkkey, start, end, token):
     return json.dumps(merged_dict).encode('utf-8')
 
 def grabcoopvars(jsondict, snowvar, pcpvar):
-    coopdata = {'stationname': [], 'stid': [], 'Lat': [], 'Lon': [], 'datetime': [], 'snowfall': [], 'Precip': [], 'ObType': []}
+    coopdata = {'stationname': [], 'stid': [], 'Lat': [], 'Lon': [], 'datetime': [], 'snowfall': [], 'Precip': [], 'ObType': [],
+                **{column: [] for column in STATION_COLUMNS}}
     for site in jsondict['STATION']:
         name = site['NAME']
         stid = site['STID']
@@ -800,6 +839,8 @@ def grabcoopvars(jsondict, snowvar, pcpvar):
         coopdata['snowfall'].append(snw)
         coopdata['Precip'].append(pcp)
         coopdata['ObType'].append(obtype)
+        for column, value in synoptic_station_metadata(site, 'COOP').items():
+            coopdata[column].append(value)
     return coopdata     
 
 def getzeroes(sitelist):
@@ -813,14 +854,16 @@ def getzeroes(sitelist):
 
 
 def parsezerodata(json_response):
-    sitedict = {'stationname': [], 'Lat': [], 'Lon': [], 'snowfall': []}
-    for response in json_response['STATION']:
-        sitedict['stationname'].append(response['STID'])
-        sitedict['Lat'].append(float(response['LATITUDE']))
-        sitedict['Lon'].append(float(response['LONGITUDE']))
-        sitedict['snowfall'].append(0)
-    df = pd.DataFrame(sitedict)
-    return df
+    rows = [{
+        'stationname': site['STID'],
+        'Lat': float(site['LATITUDE']),
+        'Lon': float(site['LONGITUDE']),
+        'snowfall': 0,
+        **synoptic_station_metadata(site),
+        'measurement_method': 'analyst_entered_zero',
+        'zero_reason': 'analyst_entered_zero',
+    } for site in json_response['STATION']]
+    return pd.DataFrame(rows)
 
     
 
@@ -864,8 +907,6 @@ VARKEY = SC.VARKEY
  
 SNOTEL_SHEET = False
 
-SNOTEL_DICT = SC.SNOTEL_DICT
-
 SNOTELCSVFILE = SC.SNOTELCSVFILE
 
 GRAPHICSPATH = SC.GRAPHICSPATH
@@ -880,7 +921,7 @@ LOG_FILE = SC.LOG_FILE
 
 def execute(START, END, WFO, ZEROS):
     global LOG_PATH, LOG_FILE, LSR_FILE, LSR_DICT, LSRURL, SNOTEL_URL, COOPNETWORK, TOKEN
-    global SNOWVAR, PCPVAR, COOP_FILE, SNOTEL_DICT, SNOTEL_SHEET, NETWORK
+    global SNOWVAR, PCPVAR, COOP_FILE, SNOTEL_SHEET, NETWORK
     global SNOTELCSVFILE, GRAPHICSPATH, OUTFILE
     # Setting up our logging
     # using the default root logger
@@ -977,7 +1018,7 @@ def execute(START, END, WFO, ZEROS):
         #print(jsondata)
         # now formatting the dataframes with 15 days of data
         logger.info('Now formatting and smoothing snotel data')
-        snoteloutput = formatSNOTELcsv(GRAPHICSPATH, jsondata, SNOTEL_DICT, START, END)
+        snoteloutput = formatSNOTELcsv(GRAPHICSPATH, jsondata, {key: [] for key in SC.SNOTEL_DICT}, START, END)
         # creating output csv
         snotelcsv = pd.DataFrame(snoteloutput)
         newsnotelcsv = snotelcsv.rename(columns={'STID': 'stationname', 'Filtered_Depth':'snowfall'})
@@ -1001,15 +1042,22 @@ def execute(START, END, WFO, ZEROS):
     
     ## Merging all the data in to one csv
     logger.info('Now merging all the data together...')
-    cocorahdf = pd.read_csv(os.path.join(DATAPATH, cocoflname))
-    coopdf = pd.read_csv(os.path.join(DATAPATH, COOP_FILE))
-    lsrdf = pd.read_csv(os.path.join(DATAPATH, LSR_FILE))
-    snoteldf = pd.read_csv(os.path.join(DATAPATH, SNOTELCSVFILE))
+    metadata_dtypes = {'station_id': str, 'network_id': str}
+    cocorahdf = pd.read_csv(os.path.join(DATAPATH, cocoflname), dtype=metadata_dtypes)
+    cocorahdf = cocorahdf.assign(network_name='CoCoRaHS', site_type='CoCoRaHS',
+                                measurement_method='reported_new_snow')
+    coopdf = pd.read_csv(os.path.join(DATAPATH, COOP_FILE), dtype=metadata_dtypes)
+    coopdf = coopdf.assign(measurement_method='reported_new_snow')
+    lsrdf = pd.read_csv(os.path.join(DATAPATH, LSR_FILE)).assign(measurement_method='reported_new_snow')
+    snoteldf = pd.read_csv(os.path.join(DATAPATH, SNOTELCSVFILE), dtype=metadata_dtypes)
+    if 'measurement_method' not in snoteldf:
+        # Older manually maintained SNOTEL exports may predate the metadata columns.
+        snoteldf['measurement_method'] = 'snow_depth_change'
+    frames = [lsrdf, coopdf, cocorahdf, snoteldf]
     if len(ZEROS) > 0:
-        finaldf = pd.concat([lsrdf, coopdf, cocorahdf, snoteldf, zerosdf])
-    else:
-        finaldf = pd.concat([lsrdf, coopdf, cocorahdf, snoteldf])
-    finaldf.to_csv(os.path.join(DATAPATH, OUTFILE), columns=KEEP_COLS, index=False)
+        frames.append(zerosdf)
+    finaldf = build_qc_table(frames, KEEP_COLS, trstart, trend, TOKEN)
+    finaldf.to_csv(os.path.join(DATAPATH, OUTFILE), index=False)
     logger.info('All done with merging of snow data.  Please check %s and QC final output before plotting!', os.path.join(DATAPATH, OUTFILE))
 
 
