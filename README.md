@@ -25,6 +25,19 @@
 6. 'setup.py' should download your ArcPro .aprx file and associated .gdb and layers needed to run the tool as well as appropriate shapefiles.  It will also create the needed directories on your local machine.
 7. #### Note that any time the Alaska public zones are updated, you'll need to re-run 'setup.py' to stay current!
 
+## LSR downloads
+
+On Windows, `GetSnowfallData.py` downloads IEM's NWS Local Storm Reports
+using built-in Windows PowerShell and Windows' HTTPS certificate handling.
+No additional Python packages or certificate-verification changes are required.
+The selected UTC start/end times and CWA are passed to IEM's HTTPS GeoJSON endpoint.
+Legacy IEM HTTP/PHP URLs in existing configurations are upgraded automatically.
+Downloads use a temporary file that is removed after each request.
+
+If a download fails, the GUI displays the error and stays open so you can retry.
+Check that Windows PowerShell is available and permitted by your organization's
+policies. Other platforms use Python's standard HTTPS downloader.
+
 ## Running the Tool
 
 ### Quality Control (QC) and Analysis Workflow
