@@ -25,6 +25,7 @@ from matplotlib.dates import DateFormatter, DayLocator
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 from matplotlib.figure import Figure
 import snowfalloutputconfig as SC
+from nws_lsr import download_nws_lsr, NWSLSRError
 
 def removegraphics(gpath):
     for f in os.listdir(gpath):
@@ -34,12 +35,19 @@ class LSRDownloadError(RuntimeError):
     """An LSR request failed or did not return a GeoJSON collection."""
 
 
-def downloadLSR(base_url, start, end, wfo):
+def downloadLSR(base_url, start, end, wfo, source="IEM"):
     """Download LSRs without adding packages to the ArcGIS Python environment.
 
     Windows PowerShell uses Windows' HTTPS certificate handling. Other
     platforms retain urllib's verified HTTPS connection.
     """
+    if source == "NWS API (experimental)":
+        try:
+            return download_nws_lsr(_download_lsr_json, start, end, wfo)
+        except NWSLSRError as exc:
+            raise LSRDownloadError(str(exc)) from exc
+    if source != "IEM":
+        raise LSRDownloadError("Unknown LSR source: " + source)
     # Older configurations use HTTP and the legacy PHP endpoint. Upgrade only
     # IEM's known LSR endpoints without requiring a configuration-file edit.
     endpoint = urllib.parse.urlsplit(base_url)
@@ -55,6 +63,20 @@ def downloadLSR(base_url, start, end, wfo):
     logger.info("Downloading LSRs from %s", url)
     print(f"LSR URL is: {url}")
 
+    data = _download_lsr_json(url)
+    if (not isinstance(data, dict)
+            or data.get("type") != "FeatureCollection"
+            or not isinstance(data.get("features"), list)):
+        raise LSRDownloadError(
+            "The LSR service did not return a valid GeoJSON FeatureCollection. "
+            "Please try again later."
+        )
+    logger.info("Received %s LSR reports", len(data["features"]))
+    return data
+
+
+def _download_lsr_json(url):
+    """Fetch JSON using native Windows HTTPS handling without extra packages."""
     try:
         if sys.platform == "win32":
             # Use a unique file per request; clean it up on success or failure.
@@ -72,7 +94,8 @@ def downloadLSR(base_url, start, end, wfo):
                     "$ErrorActionPreference = 'Stop'; "
                     "Invoke-WebRequest -UseBasicParsing "
                     "-Uri $env:SNOWFALL_LSR_URL "
-                    "-OutFile $env:SNOWFALL_LSR_OUTPUT -TimeoutSec 30"
+                    "-OutFile $env:SNOWFALL_LSR_OUTPUT -TimeoutSec 30 "
+                    "-UserAgent 'Alaska-Snowfall-Analysis (https://github.com/david-levin11/Alaska-Snowfall-Analysis)'"
                 )
                 subprocess.run(
                     [powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
@@ -84,7 +107,10 @@ def downloadLSR(base_url, start, end, wfo):
                 with open(output_path, encoding="utf-8-sig") as response:
                     data = json.load(response)
         else:
-            with urllib.request.urlopen(url, timeout=30) as response:
+            request = urllib.request.Request(url, headers={
+                "User-Agent": "Alaska-Snowfall-Analysis (https://github.com/david-levin11/Alaska-Snowfall-Analysis)"
+            })
+            with urllib.request.urlopen(request, timeout=30) as response:
                 data = json.load(response)
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()
@@ -100,14 +126,6 @@ def downloadLSR(base_url, start, end, wfo):
             f"Could not download or read LSR data: {exc}"
         ) from exc
 
-    if (not isinstance(data, dict)
-            or data.get("type") != "FeatureCollection"
-            or not isinstance(data.get("features"), list)):
-        raise LSRDownloadError(
-            "The LSR service did not return a valid GeoJSON FeatureCollection. "
-            "Please try again later."
-        )
-    logger.info("Received %s LSR reports", len(data["features"]))
     return data
 
 def formatLSRcsv(json_dict, outputdict):
@@ -953,7 +971,7 @@ LOG_FILE = SC.LOG_FILE
 
 ###########################  Main Script #####################################
 
-def execute(START, END, WFO, ZEROS):
+def execute(START, END, WFO, ZEROS, lsr_source="IEM"):
     global LOG_PATH, LOG_FILE, LSR_FILE, LSR_DICT, LSRURL, SNOTEL_URL, COOPNETWORK, TOKEN
     global SNOWVAR, PCPVAR, COOP_FILE, SNOTEL_DICT, SNOTEL_SHEET, NETWORK
     global SNOTELCSVFILE, GRAPHICSPATH, OUTFILE
@@ -987,10 +1005,16 @@ def execute(START, END, WFO, ZEROS):
     else:
         pass
         
-    lsr_json = downloadLSR(LSRURL, START, END, WFO)
+    logger.info('LSR source is %s', lsr_source)
+    lsr_json = downloadLSR(LSRURL, START, END, WFO, source=lsr_source)
+    if 'nws_audit' in lsr_json:
+        audit_path = os.path.join(DATAPATH, f'LSR_NWS_{WFO}_{START}_{END}.json')
+        with open(audit_path, 'w', encoding='utf-8') as audit_file:
+            json.dump(lsr_json, audit_file, indent=2)
+        logger.info('Saved NWS reports and raw bulletin audit to %s', audit_path)
     #print(f"LSR data is: {lsr_json}")
     #lsr_json = parse_json(lsrdata)
-    lsr_df = pd.DataFrame(formatLSRcsv(lsr_json, LSR_DICT))
+    lsr_df = pd.DataFrame(formatLSRcsv(lsr_json, {key: [] for key in LSR_DICT}))
     logger.info('Got LSRs!')
     #print(lsr_json)
     # error handling for empty dataframes
@@ -999,7 +1023,8 @@ def execute(START, END, WFO, ZEROS):
         logger.info('Sorting LSRs and keeping only the latest one')
         sorted_df = lsr_df.sort_values(by = 'datetime', ascending=False)
         # now we remove duplicates  in lat and lon taking the latest lsr
-        trimmed_df = sorted_df.drop_duplicates(subset=['Lat', 'Lon'], keep='first')
+        snow_only = sorted_df[sorted_df['Type'].fillna('').astype(str).str.contains('SNOW')]
+        trimmed_df = snow_only.drop_duplicates(subset=['Lat', 'Lon'], keep='first')
         # making sure we just have snow LSRs
         logger.info('Dropping non snow LSRs')
         snowdf = trimmed_df[trimmed_df['Type'].str.contains('SNOW')]
@@ -1105,7 +1130,7 @@ def input():
     logger = logging.getLogger('')
     #execute(START, END, CWA, ZEROS)
     try:
-        execute(START, END, CWA, ZEROS)
+        execute(START, END, CWA, ZEROS, lsr_source=lsr_source_var.get())
         tkinter.messagebox.showwarning(title=None, message=f'All done with merging of snow data.  \n\nPlease check {os.path.join(DATAPATH, OUTFILE)} and QC final output before plotting! \n\nHit "Quit" to close main window or enter new dates to try again.')
     except ValueError:
         logger.info('Wrong datetime format! Must be YYYYmmddHHMM. Ex: 202012021800')
@@ -1131,7 +1156,7 @@ window = tkinter.Tk()
 
 window.title('Get Snowfall Data')
 
-window.geometry("%dx%d+%d+%d" % (600, 600, 800, 800))
+window.geometry("%dx%d+%d+%d" % (680, 760, 800, 800))
 
 window.eval('tk::PlaceWindow %s center' % window.winfo_toplevel())
 
@@ -1148,6 +1173,14 @@ clicked.set(SC.DEFAULT_CWA)
 #creating dropdown menu
 dropdown = tkinter.OptionMenu(window, clicked, *SC.CWAS)
 dropdown.pack(side='top',padx=10, pady=10, expand='no', fill='y')
+
+lsr_source_label = tkinter.Label(window, text='LSR Data Source', font=('Arial', 12, 'bold'), bg='blue', fg='white')
+lsr_source_label.pack()
+lsr_source_var = tkinter.StringVar(value='IEM')
+lsr_source_menu = tkinter.OptionMenu(window, lsr_source_var, 'IEM', 'NWS API (experimental)')
+lsr_source_menu.pack(pady=5)
+lsr_source_note = tkinter.Label(window, text='NWS API is experimental; historical completeness is not guaranteed.\nUse IEM for older cases or to compare results.', bg='blue', fg='white')
+lsr_source_note.pack()
 
 label = tkinter.Label(window,text='Enter Start Time (UTC): YYYYmmddHHMM', font=('Arial', 12, 'bold'))
 label.config(bg='blue', fg='white')
