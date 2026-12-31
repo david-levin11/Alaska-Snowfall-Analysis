@@ -11,17 +11,20 @@ import tempfile
 import unittest
 from datetime import datetime
 from unittest.mock import patch
+from unittest.mock import Mock
 import urllib.parse
 import urllib.request
+from nws_lsr import download_nws_lsr, NWSLSRError
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'GetSnowfallData.py'
 tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
-names = {'LSRDownloadError', 'downloadLSR', 'formatLSRcsv'}
+names = {'LSRDownloadError', 'downloadLSR', '_download_lsr_json', 'formatLSRcsv'}
 nodes = [node for node in tree.body
          if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names]
 namespace = dict(os=os, sys=sys, subprocess=subprocess, tempfile=tempfile,
-                 urllib=urllib, json=json, logging=logging, datetime=datetime)
+                 urllib=urllib, json=json, logging=logging, datetime=datetime,
+                 download_nws_lsr=download_nws_lsr, NWSLSRError=NWSLSRError)
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), namespace)
 download = namespace['downloadLSR']
 DownloadError = namespace['LSRDownloadError']
@@ -76,6 +79,20 @@ class LSRDownloadTests(unittest.TestCase):
         with patch.object(subprocess, 'run', side_effect=self.fake_download(json.dumps(empty))):
             self.assertEqual(self.request(), empty)
 
+    def test_nws_source_routes_through_shared_downloader(self):
+        nws = Mock(return_value=REPORT)
+        with patch.dict(namespace, download_nws_lsr=nws):
+            self.assertEqual(download(BASE, '202612300900', '202612311800', 'AFC',
+                                      source='NWS API (experimental)'), REPORT)
+        self.assertIs(nws.call_args.args[0], namespace['_download_lsr_json'])
+
+    def test_nws_parser_failure_becomes_gui_download_error(self):
+        nws = Mock(side_effect=NWSLSRError('Unrecognized snowfall row'))
+        with patch.dict(namespace, download_nws_lsr=nws):
+            with self.assertRaisesRegex(DownloadError, 'Unrecognized snowfall row'):
+                download(BASE, '202612300900', '202612311800', 'AFC',
+                         source='NWS API (experimental)')
+
     def test_legacy_config_uses_https_geojson(self):
         for base in ['http://mesonet.agron.iastate.edu/geojson/lsr.php?',
                      'https://mesonet.agron.iastate.edu/geojson/lsr.php?']:
@@ -129,3 +146,4 @@ class LSRDownloadTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
