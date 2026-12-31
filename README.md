@@ -38,6 +38,38 @@ If a download fails, the GUI displays the error and stays open so you can retry.
 Check that Windows PowerShell is available and permitted by your organization's
 policies. Other platforms use Python's standard HTTPS downloader.
 
+## Experimental NWS API LSR source
+
+The Get Snowfall Data GUI now has an **LSR Data Source** menu. **IEM** remains
+selected by default. Choose **NWS API (experimental)** to retrieve original NWS
+LSR bulletins for AFC, AFG, or AJK and parse their snowfall entries locally.
+Both choices use built-in PowerShell on Windows; no new Python packages are needed.
+
+The NWS option searches product issuance times from the requested start through
+seven days beyond the requested end to capture delayed reports. It then filters
+individual reports by their occurrence time converted to UTC, including both
+requested boundaries. Future bulletins cannot be retrieved before they are issued.
+The seven-day search extension is not a statement about API archive retention.
+Historical completeness is not guaranteed; use IEM to check older cases.
+
+For repeated reports with the same occurrence time and coordinates, the
+latest-issued bulletin supplies the value. The existing final LSR CSV retains
+the latest snowfall report at each location. Corrections that change a report's
+time or coordinates need manual QC because they cannot reliably be linked to
+the original entry. Trace amounts, unsupported formats, and ambiguous DST times
+produce an error for manual review rather than silently dropping reports.
+
+Each successful NWS request writes an audit file alongside the CSV files:
+`Data/LSR_NWS_{CWA}_{START}_{END}.json`. It includes the matched reports, raw
+bulletins, and counts of products and parsed snowfall entries. No available
+bulletins produces a warning/error rather than an assertion of zero snowfall.
+
+To compare sources, run the same CWA and UTC interval once with NWS and once
+with IEM. Copy `Data/LSR.csv` to a different filename between runs because the
+normal download workflow overwrites it. For the initial AFC test use
+`202612300900` through `202612311800`; the reported Potter Valley observation
+is 5.0 inches at `2026-12-31 00:20 UTC` if that bulletin remains available.
+
 ## Running the Tool
 
 ### Quality Control (QC) and Analysis Workflow
@@ -77,6 +109,7 @@ policies. Other platforms use Python's standard HTTPS downloader.
 Your snowfall analysis is now complete. If you have suggestions for additional data sources, please contact David Levin.
 
 For any issues, feel free to reach out!
+
 
 
 
