@@ -10,6 +10,10 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 import urllib
+import urllib.parse
+import urllib.request
+import subprocess
+import tempfile
 import requests
 import tkinter
 import tkinter.messagebox
@@ -26,14 +30,77 @@ def removegraphics(gpath):
     for f in os.listdir(gpath):
         os.remove(os.path.join(gpath, f))
 
-def downloadLSR(base_url, start, end, wfo):
-    # base_url like "https://example/lsr?"; we’ll handle "?" vs none below
-    params = {"sts": start, "ets": end, "wfos": wfo}
-    separator = "&" if "?" in base_url else "?"
-    url = base_url + separator + urllib.parse.urlencode(params)
+class LSRDownloadError(RuntimeError):
+    """An LSR request failed or did not return a GeoJSON collection."""
 
-    with urllib.request.urlopen(url, timeout=20) as resp:
-        return json.load(resp)  # returns a Python dict
+
+def downloadLSR(base_url, start, end, wfo):
+    """Download LSRs without adding packages to the ArcGIS Python environment.
+
+    Windows PowerShell uses Windows' HTTPS certificate handling. Other
+    platforms retain urllib's verified HTTPS connection.
+    """
+    params = {"sts": start, "ets": end, "wfos": wfo}
+    separator = "" if base_url.endswith(("?", "&")) else ("&" if "?" in base_url else "?")
+    url = base_url + separator + urllib.parse.urlencode(params)
+    logger = logging.getLogger(__name__)
+    logger.info("Downloading LSRs from %s", url)
+    print(f"LSR URL is: {url}")
+
+    try:
+        if sys.platform == "win32":
+            # Use a unique file per request; clean it up on success or failure.
+            with tempfile.TemporaryDirectory(prefix="snowfall_lsr_") as temp_dir:
+                output_path = os.path.join(temp_dir, "reports.geojson")
+                env = os.environ.copy()
+                # Pass values as data, rather than interpolating PowerShell code.
+                env["SNOWFALL_LSR_URL"] = url
+                env["SNOWFALL_LSR_OUTPUT"] = output_path
+                powershell = os.path.join(
+                    env.get("SystemRoot", r"C:\Windows"),
+                    "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+                )
+                command = (
+                    "$ErrorActionPreference = 'Stop'; "
+                    "Invoke-WebRequest -UseBasicParsing "
+                    "-Uri $env:SNOWFALL_LSR_URL "
+                    "-OutFile $env:SNOWFALL_LSR_OUTPUT -TimeoutSec 30"
+                )
+                subprocess.run(
+                    [powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
+                     "-Command", command],
+                    env=env, check=True, capture_output=True, text=True,
+                    timeout=45,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                with open(output_path, encoding="utf-8-sig") as response:
+                    data = json.load(response)
+        else:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                data = json.load(response)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise LSRDownloadError(
+            f"Windows PowerShell could not download LSRs.\n{detail}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LSRDownloadError(
+            "The LSR download timed out. Please check your connection and try again."
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise LSRDownloadError(
+            f"Could not download or read LSR data: {exc}"
+        ) from exc
+
+    if (not isinstance(data, dict)
+            or data.get("type") != "FeatureCollection"
+            or not isinstance(data.get("features"), list)):
+        raise LSRDownloadError(
+            "The LSR service did not return a valid GeoJSON FeatureCollection. "
+            "Please try again later."
+        )
+    logger.info("Received %s LSR reports", len(data["features"]))
+    return data
 
 def formatLSRcsv(json_dict, outputdict):
     # looping through the json features
@@ -1043,6 +1110,9 @@ def input():
         tkinter.messagebox.showwarning(title=None, message='End date is before your start date.  Please try again!')
         window.destroy()
         sys.exit()
+    except LSRDownloadError as exc:
+        logger.exception("LSR download failed")
+        tkinter.messagebox.showerror(title="LSR download failed", message=str(exc))
     except RuntimeError:
         logger.info('Requested time range is > 5 days.  Try again with a shorter time range')
         tkinter.messagebox.showwarning(title=None, message='Requested time range is > 5 days.  Try again with a shorter time range')
