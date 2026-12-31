@@ -40,6 +40,14 @@ def downloadLSR(base_url, start, end, wfo):
     Windows PowerShell uses Windows' HTTPS certificate handling. Other
     platforms retain urllib's verified HTTPS connection.
     """
+    # Older configurations use HTTP and the legacy PHP endpoint. Upgrade only
+    # IEM's known LSR endpoints without requiring a configuration-file edit.
+    endpoint = urllib.parse.urlsplit(base_url)
+    if (endpoint.hostname == "mesonet.agron.iastate.edu"
+            and endpoint.path in ("/geojson/lsr.php", "/geojson/lsr.geojson")):
+        base_url = endpoint._replace(
+            scheme="https", path="/geojson/lsr.geojson"
+        ).geturl()
     params = {"sts": start, "ets": end, "wfos": wfo}
     separator = "" if base_url.endswith(("?", "&")) else ("&" if "?" in base_url else "?")
     url = base_url + separator + urllib.parse.urlencode(params)
